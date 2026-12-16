@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+  <meta name="theme-color" content="#060c0a">
+  <meta name="description" content="An interactive three-dimensional ASCII bouquet.">
+  <title>A Bouquet for Your Happiness</title>
+  <style>
+    *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+    html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#060c0a;overscroll-behavior:none}
+    body{height:100dvh;position:fixed;inset:0;user-select:none;-webkit-user-select:none}
+    canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab;outline:none}
+    canvas:active{cursor:grabbing}
+  </style>
+</head>
+<body>
+<canvas id="artwork" role="img" aria-label="3D ASCII 꽃꽂이. 위로 드래그하면 꽃이 피고 아래로 드래그하면 닫힙니다. 좌우로 드래그하면 회전합니다." tabindex="0"></canvas>
+<script>
+(() => {
+  'use strict';
+  const canvas=document.getElementById('artwork');
+  const ctx=canvas.getContext('2d',{alpha:false});
+  const PI=Math.PI, TAU=2*PI;
+  const clamp=(x,a=0,b=1)=>Math.min(b,Math.max(a,x));
+  const ease=x=>{x=clamp(x);return x*x*(3-2*x)};
+  const lerp=(a,b,t)=>a+(b-a)*t;
+  const normalized=v=>{const l=Math.hypot(...v)||1;return v.map(n=>n/l)};
+  const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+  const shades='.,:;-=+*#%&@';
+  const hues=[
+    [233,153,172], [255,220,192], [190,100,139],
+    [166,153,211], [182,161,215], [247,246,224],
+    [93,168,112], [130,187,133], [231,195,129],
+    [52,116,83], [201,168,142], [255,230,208],
+    [199,132,148], [255,238,190], [255,251,232]
+  ];
+  const colorBook=hues.map((h,k)=>Array.from({length:64},(_,j)=>{
+    const light=j/63*1.25;
+    const white=Math.max(0,light-.84)*.66;
+    return `rgb(${h.map(v=>Math.round(clamp(v*light+(255-v)*white,0,255))).join(',')})`;
+  }));
+  let W=0,H=0,cols=0,rows=0,cw=0,ch=0,font=0,scale=0;
+  let zbuf,glyphs,inks;
+  let bloom=.055,bloomGoal=.055,yaw=-.10,yawGoal=-.10;
+  let lastFrame=0,frame=0,dirty=true,activePointer=null,lastX=0,lastY=0;
+  let cyaw=1,syaw=0,pitch=.02;
+  const fixed=[];
+  const particles=[];
+  let particleCredit=0;
+  const palette={pink:0,cream:1,rose:2,lilac:3,violet:4,white:5,green:6,leaf:7,gold:8,deep:9,ribbon:12,spark:13,glimmer:14};
+  const [GREEN,LEAF,GOLD,WHITE,DEEP,RIBBON]=[palette.green,palette.leaf,palette.gold,palette.white,palette.deep,palette.ribbon];
+  const flowers=[];
+  // Uneven, deliberately offset floral groups: ivory, blush and lilac instead of a rainbow.
+  // [azimuth, radial distance, height, flower radius, palette, tilt, species]
+  const arrangement=[
+    [-1.12,.61,3.02,.67,'pink',1.65,'zinnia'],
+    [ .66,.58,2.62,.66,'cream',1.45,'zinnia'],
+    [2.24,.48,2.73,.56,'lilac',1.35,'corn'],
+    [3.53,.43,2.45,.72,'pink',1.61,'zinnia'],
+    [-2.42,1.13,2.26,.62,'cream',.91,'zinnia'],
+    [-1.36,1.24,2.11,.64,'lilac',.68,'corn'],
+    [-.59,1.24,2.23,.74,'cream',.80,'zinnia'],
+    [ .22,1.09,1.90,.74,'pink',.83,'zinnia'],
+    [1.17,1.35,2.01,.63,'pink',.69,'zinnia'],
+    [1.92,1.19,2.19,.57,'violet',.91,'corn'],
+    [2.86,1.25,1.83,.67,'cream',.78,'zinnia'],
+    [-2.62,1.51,1.22,.59,'pink',.29,'zinnia'],
+    [-1.76,1.46,1.40,.70,'rose',.40,'zinnia'],
+    [-.97,1.52,.87,.58,'lilac',.35,'corn'],
+    [-.04,1.42,1.09,.71,'cream',.34,'zinnia'],
+    [ .76,1.48,.81,.57,'pink',.24,'zinnia'],
+    [1.51,1.59,1.25,.65,'cream',.38,'zinnia'],
+    [2.43,1.45,.98,.61,'lilac',.36,'corn'],
+    [3.24,1.37,1.37,.58,'rose',.44,'zinnia'],
+    [-.23,.30,3.22,.51,'cream',2.1,'zinnia']
+  ];
+  arrangement.forEach(([a,rr,y,r,color,up,type],j)=>{
+    const ca=Math.cos(a),sa=Math.sin(a),rad=a+.13*Math.sin(j*3.7);
+    const offset=.085+.048*(j%3);
+    flowers.push({type,x:sa*rr-.16*(y>2.3),z:ca*rr,y,r,baseX:offset*sa,baseZ:offset*ca,cutY:-2.80+.16*Math.sin(j*2.3),angle:a,p:palette[color],n:[Math.sin(rad),up,Math.cos(rad)],delay:.015+.31*((j*7)%11)/10,twist:j*.67});
+  });
+  function basis(n){n=normalized(n);const axis=Math.abs(n[1])>.93?[1,0,0]:[0,1,0];const u=normalized(cross(axis,n)),v=cross(n,u);return [u,v,n]}
+  flowers.forEach(f=>f.basis=basis(f.n));
+  function realSize(){
+    W=canvas.clientWidth;H=canvas.clientHeight;
+    const dpr=Math.min(3,window.devicePixelRatio||1);
+    canvas.width=Math.round(W*dpr);canvas.height=Math.round(H*dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    // Bold, visibly discrete ASCII cells instead of tiny photographic-looking texture.
+    font=clamp(Math.min(W,H)*.014,6.3,10.4);
+    cw=font*.615;ch=font*.89;
+    cols=Math.ceil(W/cw);rows=Math.ceil(H/ch);
+    scale=Math.min(W/5.55,H/7.75);
+    zbuf=new Float32Array(cols*rows);glyphs=new Uint8Array(cols*rows);inks=new Uint16Array(cols*rows);
+    ctx.font=`600 ${font}px 'Courier New', monospace`;
+    ctx.textAlign='center';ctx.textBaseline='middle';
+    dirty=true;requestDraw();
+  }
+  function plot(x,y,z,hue,light,glyph=-1){
+    let X=x*cyaw+z*syaw,Z=z*cyaw-x*syaw;
+    let Y=y-pitch*Z;Z+=pitch*y;
+    const p=12/(12-Z);
+    const px=W*.5+X*scale*p,py=H*.5-(Y-.25)*scale*p;
+    const i=Math.floor(px/cw),j=Math.floor(py/ch);
+    if(i<0||j<0||i>=cols||j>=rows)return;
+    const k=j*cols+i;
+    if(Z<zbuf[k])return;
+    zbuf[k]=Z;
+    const l=clamp(light,.14,1.25);
+    glyphs[k]=1+(glyph<0?Math.floor(clamp(l*.88)* (shades.length-1)):glyph);
+    inks[k]=hue*64+Math.round(l/1.25*63);
+  }
+  const keep=(...p)=>fixed.push(p);
+  function local(f,a,b,c,col,l,glyph=-1){
+    const [u,v,n]=f.basis;
+    plot(f.x+u[0]*a+v[0]*b+n[0]*c,f.y+u[1]*a+v[1]*b+n[1]*c,f.z+u[2]*a+v[2]*b+n[2]*c,col,l,glyph);
+  }
+  function stem(path,r,col){
+    for(let i=0;i<=100;i++){
+      const t=i/100,p=path(t),rad=r*(1-.28*t);
+      for(let j=0;j<10;j++){
+        const a=j/10*TAU;
+        keep(p[0]+rad*Math.cos(a),p[1],p[2]+rad*Math.sin(a),col,.45+.42*(.5+.5*Math.sin(a))+.10*t);
+      }
+    }
+  }
+  const tieY=-1.53;
+  function stalk(f){
+    return t=>{
+      const y=lerp(f.cutY,f.y,t);
+      if(y<tieY){
+        const q=(y-f.cutY)/(tieY-f.cutY),s=lerp(1.6,.70,q);
+        return [f.baseX*s+.035*Math.sin(q*PI+f.angle),y,f.baseZ*s];
+      }
+      const q=(y-tieY)/(f.y-tieY),bend=Math.pow(q,1.16);
+      return [lerp(f.baseX*.70,f.x,bend)+.13*Math.sin(q*PI)*Math.sin(f.angle),y,lerp(f.baseZ*.70,f.z,bend)+.13*Math.sin(q*PI)*Math.cos(f.angle)];
+    };
+  }
+  function leaf(p,len,a,tilt,width){
+    const sa=Math.sin(a),ca=Math.cos(a);
+    for(let i=0;i<=29;i++){
+      const t=i/29,outline=Math.pow(Math.sin(PI*t),.79);
+      for(let j=-10;j<=10;j++){
+        const q=j/10,w=width*outline*q;
+        const x=p[0]+sa*(len*t+.12*Math.sin(PI*t))+ca*w;
+        const y=p[1]+tilt*len*t+.17*Math.sin(PI*t)-.10*q*q;
+        const z=p[2]+ca*(len*t+.12*Math.sin(PI*t))-sa*w;
+        const vein=Math.abs(q)<.07;
+        const diagonal=Math.abs((t*10-Math.abs(q)*.72)%1-.5)<.06;
+        const l=vein?1.12:.55+.30*(q+1)/2+.19*(1-q*q)+(diagonal?.07:0);
+        keep(x,y,z,vein?GREEN:LEAF,l,vein?7:-1);
+      }
+    }
+  }
+  const bells=[];
+  function ribbon(){
+    // A narrow satin ribbon closes around the stems, without any wrapping paper.
+    for(let k=0;k<100;k++){
+      const a=k/100*TAU;
+      for(let j=0;j<=10;j++){
+        const v=(j/10-.5)*.17,r=.174+.016*Math.cos(a*2+v*8);
+        keep(Math.sin(a)*r,tieY+v,Math.cos(a)*r,RIBBON,.75+.25*Math.cos(a-1.2)**2,j===0||j===10?4:-1);
+      }
+    }
+    for(const sign of [-1,1]){
+      for(let j=0;j<=44;j++){
+        const t=j/44,a=t*TAU;
+        for(let k=-8;k<=8;k++){
+          const q=k/8,w=.057*q;
+          keep(sign*(.021+(.20+(sign>0?.025:0))*(1-Math.cos(a))),tieY+.195*Math.sin(a)+w+.024*sign*t,.19+.12*Math.sin(a*.5)+.034*q,RIBBON,.75+.32*Math.sin(a*.5)+.10*(1-Math.abs(q)));
+        }
+      }
+      for(let i=0;i<=38;i++){
+        const t=i/38;
+        for(let j=-7;j<=7;j++){
+          const q=j/7;
+          if(t>.9&&Math.abs(q)<(t-.9)*3.8)continue;
+          const len=sign<0?.56:.68;
+          keep(sign*(.025+.26*t)+q*.075,tieY-.03-len*t,.20-.018*t+.056*Math.sin(PI*t),RIBBON,.83+.13*Math.cos(q*PI));
+        }
+      }
+    }
+    for(let i=-8;i<=8;i++)for(let j=-6;j<=6;j++){
+      const x=i/8*.085,y=j/6*.075;
+      if((x/.09)**2+(y/.08)**2<=1)keep(x,tieY+y,.31,RIBBON,1.08);
+    }
+  }
+  function staticGeometry(){
+    flowers.forEach((f,i)=>{
+      const path=stalk(f);stem(path,.033,GREEN);
+      if(i>=4&&i%4!==1){
+        leaf(path(.56+(i%4)*.027),.57+(i%3)*.12,f.angle+(.38+(i%3)*.13)*(i%2?1:-1),.30+(i%3)*.18,.13+(i%2)*.035);
+        if(i%5===0)leaf(path(.69),.49,f.angle-.75,.64,.11);
+      }
+    });
+    // Three lily-of-the-valley sprigs, distributed around the crown.
+    for(let branch=0;branch<3;branch++){
+      const a=[.91,2.67,-1.81][branch],sa=Math.sin(a),ca=Math.cos(a);
+      const heights=[2.12,2.4,1.88],radii=[2.05,1.80,1.96];
+      const arch=t=>{
+        if(t<.24){const u=t/.24;return [sa*lerp(.16,.11,u),lerp(-2.70,tieY,u),ca*lerp(.16,.11,u)]}
+        const u=(t-.24)/.76,r=.11+radii[branch]*Math.pow(u,1.45);
+        return [sa*r,lerp(tieY,heights[branch]+.38,u)-.42*Math.pow(u,7),ca*r];
+      };
+      stem(arch,.025,GREEN);
+      leaf(arch(.49),.79,a+.65,.32,.16);
+      [.55,.65,.75,.85,.95].forEach((t,i)=>{
+        const p=arch(t),side=i%2===0?1:-.55;
+        const f={x:p[0]+sa*.22+ca*.16*side,y:p[1]-.30,z:p[2]+ca*.22-sa*.16*side,r:.205-i*.005,n:[sa*.38,-1,ca*.38],delay:.09+i*.095};
+        f.basis=basis(f.n);bells.push(f);
+        stem(s=>[lerp(p[0],f.x,s),lerp(p[1],f.y,s)+.06*Math.sin(PI*s),lerp(p[2],f.z,s)],.012,GREEN);
+      });
+    }
+    ribbon();
+  }
+  staticGeometry();
+  const petalSamples=[];
+  for(let i=0;i<=26;i++){
+    const t=i/26;
+    for(let j=-8;j<=8;j++){
+      const q=j/8,edge=Math.abs(q);
+      petalSamples.push({t,q,width:Math.pow(Math.sin(PI*t),.53),sin:Math.sin(PI*t),edge,ridge:Math.cos(q*PI*1.1),rag:Math.cos(q*PI*5),tip:Math.pow(t,8),edge3:edge*edge*edge,t6:Math.pow(t,6),cornWidth:.017+.13*Math.pow(t,.62),ripples:Math.sin(q*PI*4)**2});
+    }
+  }
+  function calyx(f,b){
+    const r=f.r;
+    for(let p=0;p<6;p++){
+      const angle=p/6*TAU+.1,ca=Math.cos(angle),sa=Math.sin(angle);
+      for(let i=0;i<=12;i++){
+        let t=i/12;
+        for(let j=-4;j<=4;j++){
+          const q=j/4,w=.085*r*Math.sin(PI*t)*q,rad=r*(.06+.23*t);
+          local(f,ca*rad-sa*w,sa*rad+ca*w,r*(-.19+.36*t*(1-b)-.08*t*b),GREEN,.52+.40*(1-Math.abs(q))+.1*t);
+        }
+      }
+    }
+  }
+  function zinnia(f,b){
+    const r=f.r;
+    const layers=[
+      {count:11,length:1,width:.171,start:.14,h:0},
+      {count:9,length:.75,width:.151,start:.12,h:.085},
+      {count:7,length:.48,width:.139,start:.10,h:.155}
+    ];
+    for(let l=0;l<layers.length;l++){
+      const P=layers[l];
+      for(let j=0;j<P.count;j++){
+        const a=j/P.count*TAU+l*.39+f.twist,ca=Math.cos(a),sa=Math.sin(a);
+        const lenVar=.96+.08*Math.sin(j*3.39+l);
+        const spread=b*(.91+.09*Math.sin(j*2.7+l));
+        const openness=lerp(.115,1,spread);
+        const tint=.88+.15*Math.sin(j*2.5+l*.6);
+        for(const s of petalSamples){
+          const {t,q,width,sin,edge,ridge,tip,edge3}=s;
+          const radial=r*(.035+P.start*b+P.length*t*openness*lenVar);
+          const w=r*P.width*width*q*(.35+.65*b);
+          const folded=r*(1-b)*(.79*t-.16*t*t);
+          const bend=r*b*(P.h+.20*sin+.095*tip+.055*ridge*width-.07*t*edge);
+          const seam=.22*(1-edge*edge),edgeShadow=.43*edge3;
+          const vein=Math.abs(q)<.10&&t>.18&&t<.92?.13:0;
+          const glint=.17*Math.sin(a-1.05)+.17*sin+.14*t+.16*q;
+          const light=(.80+seam-edgeShadow+vein+glint+.025*l)*tint;
+          local(f,ca*radial-sa*w,sa*radial+ca*w,folded+bend,f.p,light,edge>.96?1:-1);
+        }
+      }
+    }
+  }
+  function cornflower(f,b){
+    const r=f.r;
+    for(let l=0;l<2;l++){
+      const n=l?8:11;
+      for(let j=0;j<n;j++){
+        const a=j/n*TAU+l*.24+f.twist,ca=Math.cos(a),sa=Math.sin(a);
+        const outer=(l?.72:1)*(.96+.04*Math.sin(j*31));
+        for(const s of petalSamples){
+          const {t,q,edge,tip,rag,t6,cornWidth,ripples}=s;
+          const jag=(.07*rag-.03)*t6;
+          const radial=r*(.045+.13*b+outer*t*(.11+.89*b)*(1+jag));
+          const w=r*q*cornWidth*(.32+.68*b)*(l?.82:1);
+          const z=r*((1-b)*.65*t+b*(.065+.29*t*t+.06*(1-edge)+l*.14+.06*rag*tip));
+          const light=.78+.16*Math.sin(a-.45)+.25*t-.33*edge*edge+.14*ripples;
+          local(f,ca*radial-sa*w,sa*radial+ca*w,z,f.p,light,edge>.95?2:-1);
+        }
+      }
+    }
+  }
+  function pollen(f,b){
+    if(b<.17)return;
+    const r=f.r*(f.type==='corn'?.23:.305)*ease((b-.17)/.83);
+    for(let k=0;k<360;k++){
+      const a=k*2.3999632297,t=Math.sqrt(k/360),rho=r*t;
+      const z=f.r*(.16+.145*Math.sqrt(1-t*t))+.019*Math.sin(k*9.7);
+      const l=.79+.28*Math.sin(k*73.2)**2;
+      local(f,rho*Math.cos(a),rho*Math.sin(a),z,f.type==='corn'?palette.violet:GOLD,l,k%11===0?11:8);
+    }
+  }
+  function bell(f,b){
+    for(let i=0;i<=27;i++){
+      const t=i/27,flg=Math.pow(t,8);
+      for(let j=0;j<54;j++){
+        const a=j/54*TAU,scallop=Math.cos(a*6)*flg;
+        const closed=.43*Math.pow(Math.sin(PI*t),.63);
+        const open=.30*Math.sin(PI*t*.87)+.62*Math.pow(t,.68)+.25*flg;
+        const radius=f.r*lerp(closed,open,b)*(1+.11*b*scallop);
+        const z=f.r*(1.20*t+.145*b*scallop);
+        const l=.68+.25*Math.cos(a-1.1)+.15*t+.10*b*flg;
+        local(f,radius*Math.cos(a),radius*Math.sin(a),z,WHITE,l);
+      }
+    }
+  }
+  function spark(){
+    // Start near a blossom and drift toward the open space around the bouquet.
+    if(particles.length>=56)return;
+    const f=flowers[4+Math.floor(Math.random()*(flowers.length-4))];
+    const a=f.angle+(Math.random()-.5)*.8,sa=Math.sin(a),ca=Math.cos(a);
+    const offset=.42+Math.random()*.42;
+    const life=.65+Math.random()*.60;
+    particles.push({x:f.x+sa*offset,y:f.y+(Math.random()-.5)*.72,z:f.z+ca*offset,
+      vx:sa*(.30+Math.random()*.65),vy:.22+Math.random()*.65,vz:ca*(.30+Math.random()*.65),
+      life,max:life,hue:Math.random()<.65?palette.spark:palette.glimmer,phase:Math.random()*TAU});
+  }
+  function dust(dt,opening,rotation){
+    const countBefore=particles.length;
+    const energy=Math.min(1,Math.max(0,opening)*6+Math.abs(rotation)*1.1);
+    if(energy>.015){
+      particleCredit+=dt*(6+energy*27);
+      while(particleCredit>=1){spark();particleCredit-=1}
+    }else particleCredit=0;
+    for(let i=particles.length-1;i>=0;i--){
+      const p=particles[i];p.life-=dt;
+      if(p.life<=0){particles.splice(i,1);continue}
+      p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;
+      p.vy-=.22*dt;
+    }
+    return countBefore>0||particles.length>0;
+  }
+  function draw(){
+    if(!W||!H)return;
+    cyaw=Math.cos(yaw);syaw=Math.sin(yaw);
+    zbuf.fill(-Infinity);glyphs.fill(0);
+    // The entire bouquet is three-dimensional, with occlusion at each character cell.
+    for(const p of fixed)plot(p[0],p[1],p[2],p[3],p[4],p[5]);
+    for(const f of flowers){
+      const b=ease((bloom-f.delay)/(1-f.delay));
+      calyx(f,b);
+      if(f.type==='zinnia')zinnia(f,b);else cornflower(f,b);
+      pollen(f,b);
+    }
+    for(const f of bells)bell(f,ease((bloom-f.delay)/(1-f.delay)));
+    for(const p of particles){
+      const life=p.life/p.max;
+      const twinkle=.75+.25*Math.sin((1-life)*TAU*2+p.phase);
+      const fade=Math.min(1,life*3.3);
+      const glyph=life>.58?7:life>.27?6:0; // *, +, .
+      plot(p.x,p.y,p.z,p.hue,(.38+.83*fade)*twinkle,glyph);
+    }
+    ctx.fillStyle='#060c0a';ctx.fillRect(0,0,W,H);
+    let prev=-1;
+    for(let j=0;j<rows;j++){
+      for(let i=0;i<cols;i++){
+        const k=j*cols+i,g=glyphs[k];if(!g)continue;
+        const ink=inks[k];
+        if(prev!==ink){ctx.fillStyle=colorBook[ink>>6][ink&63];prev=ink}
+        ctx.fillText(shades[g-1],(i+.5)*cw,(j+.53)*ch);
+      }
+    }
+  }
+  function requestDraw(){if(!frame)frame=requestAnimationFrame(render)}
+  function render(now){
+    frame=0;
+    const dt=lastFrame?Math.min(.08,(now-lastFrame)*.001):.016;lastFrame=now;
+    const f=1-Math.exp(-dt*19);
+    const moving=Math.abs(bloomGoal-bloom)>.00035||Math.abs(yawGoal-yaw)>.0005;
+    const oldBloom=bloom,oldYaw=yaw;
+    if(moving){bloom=lerp(bloom,bloomGoal,f);yaw=lerp(yaw,yawGoal,f);dirty=true}
+    else if(dirty){bloom=bloomGoal;yaw=yawGoal}
+    if(dust(Math.max(.001,dt),(bloom-oldBloom)/Math.max(.001,dt),(yaw-oldYaw)/Math.max(.001,dt)))dirty=true;
+    if(dirty){dirty=false;draw()}
+    if(moving||particles.length)requestDraw();
+  }
+  function adjust(dx,dy){
+    // Upward swipe = scrolling down through the bloom. Reverse the gesture to close it.
+    bloomGoal=clamp(bloomGoal-dy/Math.max(260,H*.62));
+    yawGoal+=dx/Math.max(220,W)*TAU;
+    dirty=true;requestDraw();
+  }
+  canvas.addEventListener('pointerdown',e=>{
+    if(activePointer!==null)return;
+    activePointer=e.pointerId;lastX=e.clientX;lastY=e.clientY;
+    try{canvas.setPointerCapture(e.pointerId)}catch{}
+    e.preventDefault();
+  });
+  canvas.addEventListener('pointermove',e=>{
+    if(e.pointerId!==activePointer)return;
+    adjust(e.clientX-lastX,e.clientY-lastY);
+    lastX=e.clientX;lastY=e.clientY;e.preventDefault();
+  });
+  const release=e=>{if(e.pointerId===activePointer)activePointer=null};
+  canvas.addEventListener('pointerup',release);canvas.addEventListener('pointercancel',release);canvas.addEventListener('lostpointercapture',release);
+  canvas.addEventListener('wheel',e=>{
+    const factor=e.deltaMode===1?16:e.deltaMode===2?H:1;
+    if(e.shiftKey)adjust(-e.deltaY*factor,0);else adjust(-e.deltaX*factor,-e.deltaY*factor);
+    e.preventDefault();
+  },{passive:false});
+  canvas.addEventListener('keydown',e=>{
+    if(e.key==='ArrowUp')adjust(0,-45);else if(e.key==='ArrowDown')adjust(0,45);
+    else if(e.key==='ArrowLeft')adjust(-30,0);else if(e.key==='ArrowRight')adjust(30,0);else return;
+    e.preventDefault();
+  });
+  window.addEventListener('resize',realSize);
+  if(window.visualViewport)window.visualViewport.addEventListener('resize',realSize);
+  realSize();
+})();
+</script>
+</body>
+</html>
